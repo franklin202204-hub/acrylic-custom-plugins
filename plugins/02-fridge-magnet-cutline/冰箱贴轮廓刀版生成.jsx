@@ -3,6 +3,7 @@
  * 冰箱贴轮廓刀版生成 v1.1
  * 用途：读取核对修改后的「冰箱贴图文_*.ai」，把每个成品组（图片 + 文字）当作整体，
  *       巡边偏移后合并成一个外轮廓刀线；再对最终路径做 +3mm → -3mm 圆角偏移并只保留 -3mm 结果；不排版、不开孔。
+ *       保存前把成品的全部文字转曲（创建轮廓），发厂文件不含活字、不依赖字体。
  * 输出：只输出一个原图文副本 + 刀线图层的 AI（不再生成纯轮廓 AI、纯轮廓图片或报告文件）。
  * 依赖同目录「矢量运算.jsx」（原巡边模块里的直接矢量偏移/合并）。
  */
@@ -549,9 +550,45 @@
         return { nodes: outNodes, bounds: finalBlock.path.geometricBounds, blocks: minusInfo.blocks.length };
     }
 
+    // ---------------- 最终成品文字转曲（创建轮廓） ----------------
+    // 厂家电脑不一定装有我们用的字体，活字直接发过去会因缺字体变形；保存带刀线 AI 前把所有文字变成矢量路径。
+    function outlineAllText(doc) {
+        var converted = 0, removedBlank = 0, failed = [], list = [];
+        try { list = snapshot(doc.textFrames); } catch (eList) { list = []; }
+        for (var i = list.length - 1; i >= 0; i--) {
+            var tf = list[i], contents = "", tfName = "";
+            try { contents = String(tf.contents || ""); } catch (eContents) { contents = ""; }
+            try { tfName = String(tf.name || ""); } catch (eTfName) { tfName = ""; }
+            if (!trim(contents)) {
+                try { tf.remove(); removedBlank++; } catch (eBlank) { }
+                continue;
+            }
+            var label = contents.length > 12 ? contents.substring(0, 12) + "…" : contents;
+            try {
+                var beforeCount = doc.textFrames.length;
+                try { if (tf.layer && tf.layer.locked) { tf.layer.locked = false; } } catch (eLayer) { }
+                try { tf.locked = false; } catch (eLocked) { }
+                try { tf.hidden = false; } catch (eHidden) { }
+                var outlined = tf.createOutline();
+                if (outlined && doc.textFrames.length < beforeCount) {
+                    try { if (tfName) { outlined.name = tfName; } } catch (eName) { }
+                    converted++;
+                } else {
+                    failed.push(label);
+                }
+            } catch (eOutline) {
+                failed.push(label + "（" + fallbackMessage(eOutline) + "）");
+            }
+        }
+        var remaining = 0;
+        try { remaining = doc.textFrames.length; } catch (eRem) { }
+        return { converted: converted, removedBlank: removedBlank, remaining: remaining, failed: failed };
+    }
+
     function buildSummary(res) {
         var msg = "完成：成功 " + res.success + "，失败 " + res.failed + "，共 " + res.total + " 组。";
         if (res.cutAi) { msg += "\n带刀线AI（唯一输出）：" + res.cutAi; }
+        if (res.cutAi) { msg += "\n文字已全部转曲（创建轮廓）：" + (res.outlinedText || 0) + " 处，成品不含活字，厂家无需安装字体。"; }
         if (res.closedInput) { msg += "\n已自动关闭保存好的输出文档，释放内存，下一轮更顺畅。"; }
         if (res.failures && res.failures.length) {
             msg += "\n失败项：";
@@ -631,7 +668,7 @@
 
     function finishOutline(st) {
         var cfg = st.cfg, inputDoc = st.inputDoc, results = st.results, failures = st.failures, total = st.total;
-        var progress = st.progress, cutAiFile = null, i, res;
+        var progress = st.progress, cutAiFile = null, i, res, outlinedText = 0;
         var ts = timestamp(), base = stem(inputDoc.name);
         if (results.length) {
             progress("正在写入刀线并另存 AI…");
@@ -652,6 +689,14 @@
                 res.finalCenter = targetCenter;
                 res.bounds = res.path.geometricBounds;
             }
+            progress("正在把文字转曲（创建轮廓）…");
+            var outlineInfo = outlineAllText(inputDoc);
+            if (outlineInfo.remaining > 0) {
+                var failDetail = "";
+                if (outlineInfo.failed && outlineInfo.failed.length) { failDetail = "：" + outlineInfo.failed.slice(0, 5).join("、"); }
+                throw Error("文字转曲未完成，仍有 " + outlineInfo.remaining + " 处活字，已停止保存以免厂家缺字体" + failDetail);
+            }
+            outlinedText = outlineInfo.converted;
             inputDoc.selection = null;
             app.redraw();
             var saveOpt = new IllustratorSaveOptions();
@@ -664,6 +709,7 @@
         var out = {
             ok: true, total: total, success: results.length, failed: failures.length,
             cutAi: cutAiFile ? cutAiFile.fsName : "",
+            outlinedText: outlinedText,
             outDir: st.outFolder.fsName, failures: failures
         };
         // 保存成功后关闭本次写入的输出文档，释放文档内存，避免 80MB+ 的 AI 每轮都留在 Illustrator 里叠加
@@ -942,7 +988,7 @@
     ddlScope.selection = 0;
     var ckAuto = panel.add("checkbox", undefined, "按刀版外轮廓最长边自动校正（连同图文整体等比缩放；不勾选＝按当前图文大小）");
     ckAuto.value = true;
-    panel.add("statictext", undefined, "默认：图片+文字合并成一个外轮廓、巡边 2.5mm、最终刀版最长边 80mm、不开孔；最终路径再做 +3mm → -3mm 圆角偏移并只保留 -3mm 结果；只输出一个图文带刀线的 AI，不做最终排版。");
+    panel.add("statictext", undefined, "默认：图片+文字合并成一个外轮廓、巡边 2.5mm、最终刀版最长边 80mm、不开孔；最终路径再做 +3mm → -3mm 圆角偏移并只保留 -3mm 结果；保存前自动把文字全部转曲（创建轮廓），发厂文件不含活字、无需安装字体；只输出一个图文带刀线的 AI，不做最终排版。");
 
     var status = win.add("statictext", undefined, "请确认 AI 文件与输出文件夹。", { multiline: true });
     status.preferredSize = [720, 28];
