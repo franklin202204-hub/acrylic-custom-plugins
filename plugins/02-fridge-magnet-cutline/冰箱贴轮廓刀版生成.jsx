@@ -552,6 +552,7 @@
     function buildSummary(res) {
         var msg = "完成：成功 " + res.success + "，失败 " + res.failed + "，共 " + res.total + " 组。";
         if (res.cutAi) { msg += "\n带刀线AI（唯一输出）：" + res.cutAi; }
+        if (res.closedInput) { msg += "\n已自动关闭保存好的输出文档，释放内存，下一轮更顺畅。"; }
         if (res.failures && res.failures.length) {
             msg += "\n失败项：";
             for (var i = 0; i < res.failures.length && i < 8; i++) { msg += "\n  " + res.failures[i].sourceName + "：" + res.failures[i].reason; }
@@ -665,6 +666,18 @@
             cutAi: cutAiFile ? cutAiFile.fsName : "",
             outDir: st.outFolder.fsName, failures: failures
         };
+        // 保存成功后关闭本次写入的输出文档，释放文档内存，避免 80MB+ 的 AI 每轮都留在 Illustrator 里叠加
+        var closedInput = false;
+        if (cutAiFile) {
+            try {
+                try { inputDoc.selection = null; } catch (ignOutlineSel) { }
+                inputDoc.close(SaveOptions.DONOTSAVECHANGES);
+                closedInput = true;
+                st.inputDoc = null;
+            } catch (closeInputErr) { }
+            try { if (st.activeBefore && st.activeBefore !== inputDoc && st.activeBefore.typename === "Document") { app.activeDocument = st.activeBefore; } } catch (ignActPrevAfterSave) { }
+        }
+        out.closedInput = closedInput;
         out.summary = buildSummary(out);
         return out;
     }

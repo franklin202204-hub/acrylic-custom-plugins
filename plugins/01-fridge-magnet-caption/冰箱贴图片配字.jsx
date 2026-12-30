@@ -9,7 +9,7 @@
 (function () {
     var SCRIPT_TITLE = "冰箱贴图片配字 v2.0";
     var DEFAULT_WORK = "";
-    var DEFAULTS = { longestCM: 8, textHeightMM: 5.4, textWidthPct: 90, gapMM: 1.0, spacingCM: 2.0, colsPerRow: 12, marginMM: 10, fallbackFont: "MicrosoftYaHei" };
+    var DEFAULTS = { longestCM: 8, textHeightMM: 5.4, textWidthPct: 90, gapMM: 1.0, spacingCM: 2.0, colsPerRow: 12, marginMM: 10, fallbackFont: "MicrosoftYaHei", placeholderText: "待补充文字" };
     var FONT_PS_MAP = {
         "ComicRelief": "ComicRelief-Regular",
         "DynaPuff": "DynaPuff-Regular",
@@ -347,6 +347,7 @@ function CaptionReaderFactory(core, script) {
                 order.hasRegion2 = true;
             }
             if (!order.fontName) { throw new Error("定制SKU " + order.sku + " 的字体为空，请检查 Excel。"); }
+            if (!trim(order.text)) { order.text = DEFAULTS.placeholderText; order.textDefaulted = true; }
             if (!/^#?[0-9A-Fa-f]{6}$/.test(trim(order.colorHex))) { throw new Error("定制SKU " + order.sku + " 的文字颜色不是 #RRGGBB：" + order.colorHex); }
             if (order.colorHex.charAt(0) !== "#") { order.colorHex = "#" + order.colorHex; }
             order.color = parseHex(order.colorHex);
@@ -445,8 +446,11 @@ function CaptionReaderFactory(core, script) {
             order = data.orders[i];
             if (!countBySku["$" + order.sku]) { missingImages.push(order); }
         }
-        // 字体预检（只检查能配上的）
-        var missingFonts = [], seenFont = {};
+        // 字体预检（只检查能配上的；缺字体只提醒，生成时自动用回退字体）
+        var missingFonts = [], seenFont = {}, defaultTextOrders = [];
+        for (i = 0; i < data.orders.length; i++) {
+            if (data.orders[i].textDefaulted) { defaultTextOrders.push(data.orders[i]); }
+        }
         for (i = 0; i < items.length; i++) {
             if (items[i].status !== "matched") { continue; }
             order = items[i].match.data;
@@ -456,7 +460,7 @@ function CaptionReaderFactory(core, script) {
             }
         }
         try { app.textFonts.getByName(DEFAULTS.fallbackFont); } catch (eFb) { missingFonts.push("回退字体 → " + DEFAULTS.fallbackFont); }
-        return { data: data, items: items, matched: matched, skipped: skipped, duplicate: 0, ignoredCopies: 0, missingImages: missingImages, missingFonts: missingFonts };
+        return { data: data, items: items, matched: matched, skipped: skipped, duplicate: 0, ignoredCopies: 0, missingImages: missingImages, missingFonts: missingFonts, defaultTextOrders: defaultTextOrders };
     }
 
     function cjkRange(code) {
@@ -487,25 +491,33 @@ function CaptionReaderFactory(core, script) {
             fallbackFont: trim(cfg.fallbackFont) || DEFAULTS.fallbackFont
         };
         var plan = buildPlan(cfg.imageFolder, cfg.excelPath);
-        batchDebug(st, "plan orders=" + plan.data.orders.length + " images=" + plan.items.length + " matched=" + plan.matched);
-        if (plan.missingFonts.length) { throw new Error("缺少字体，请先安装并重启 AI：\n" + plan.missingFonts.join("\n")); }
+        batchDebug(st, "plan orders=" + plan.data.orders.length + " images=" + plan.items.length + " matched=" + plan.matched + " missingFonts=" + plan.missingFonts.length + " defaultText=" + plan.defaultTextOrders.length);
         var items = plan.items, i, todo = [], skipped = [];
         for (i = 0; i < items.length; i++) {
             if (items[i].status === "matched") { todo.push(items[i]); }
-            else { skipped.push(baseNameOf(items[i].file.fsName) + "：" + (items[i].reason || "未匹配")); }
+            else { skipped.push((items[i].file.name || baseNameOf(items[i].file.path)) + "：" + (items[i].reason || "未匹配")); }
         }
         for (i = 0; i < plan.missingImages.length; i++) { skipped.push("缺图：" + plan.missingImages[i].sku + "（" + plan.missingImages[i].text + "）"); }
         if (!todo.length) { throw new Error("没有可配对的图片。\n" + skipped.slice(0, 20).join("\n")); }
 
-        // 字体对象
-        var mainFonts = {}, fkeys = {}, fb = st.opts.fallbackFont;
-        for (i = 0; i < todo.length; i++) {
-            fkeys["$" + todo[i].match.data.fontPS] = true;
-            fkeys["$" + fb] = true;
+        // 字体对象：缺字体不拦截，逐单用回退字体继续生成
+        var mainFonts = {}, fb = st.opts.fallbackFont, fi;
+        var fbTry = [fb, "MicrosoftYaHei", "MicrosoftYaHeiUI", "SimHei", "ArialMT"];
+        var fallbackFont = null;
+        for (fi = 0; fi < fbTry.length && !fallbackFont; fi++) {
+            if (!fbTry[fi]) { continue; }
+            try { fallbackFont = app.textFonts.getByName(fbTry[fi]); } catch (eFbTry) { }
         }
-        for (var key in fkeys) { if (fkeys.hasOwnProperty(key)) { mainFonts[key.substr(1)] = getFontByName(key.substr(1)); } }
-        var fallbackFont = mainFonts[fb];
-        batchDebug(st, "fonts ok");
+        if (!fallbackFont) { try { fallbackFont = app.textFonts[0]; } catch (eFbAny) { } }
+        if (!fallbackFont) { throw new Error("当前 Illustrator 没有可用字体，无法配字。"); }
+        st.opts.fallbackFont = fallbackFont.name;
+        for (i = 0; i < todo.length; i++) {
+            var fk = "$" + todo[i].match.data.fontPS;
+            if (!mainFonts.hasOwnProperty(fk)) {
+                try { mainFonts[fk] = app.textFonts.getByName(todo[i].match.data.fontPS); } catch (eFMain) { mainFonts[fk] = null; }
+            }
+        }
+        batchDebug(st, "fonts ok fallback=" + fallbackFont.name);
 
         st.plan = plan; st.todo = todo; st.skipped = skipped; st.mainFonts = mainFonts; st.fallbackFont = fallbackFont;
         st.opts = st.opts;
@@ -554,13 +566,17 @@ function CaptionReaderFactory(core, script) {
     }
 
     function processBatchItem(st, j) {
-        var cfg = st.cfg, opts = st.opts, it = st.todo[j], d = it.match.data, fileName = baseNameOf(it.file.fsName), group = null, rec = null;
+        var cfg = st.cfg, opts = st.opts, it = st.todo[j], d = it.match.data, fileName = (it.file.name || baseNameOf(it.file.path)), group = null, rec = null;
         try {
-            var mainFont = st.mainFonts[d.fontPS];
+            var mainFont = st.mainFonts["$" + d.fontPS], usedFallbackFont = false;
+            if (!mainFont) { mainFont = st.fallbackFont; usedFallbackFont = true; }
             if (!mainFont) { throw new Error("字体未加载：" + d.fontPS); }
+            var itemNote = "";
+            if (usedFallbackFont) { itemNote = "原字体缺失（" + d.fontName + " / " + d.fontPS + "），已用回退字体：" + st.fallbackFont.name; }
+            if (d.textDefaulted) { itemNote += (itemNote ? "；" : "") + "原文为空，已用默认文字：" + d.text; }
             group = st.layer.groupItems.add();
             group.name = "定制ID_" + d.sku + "_" + fileName;
-            group.note = "定制ID=" + d.sku + "\n文字=" + d.text + "\n字体=" + d.fontPS + "\n颜色=" + d.colorHex + "\n图片=" + it.file.path;
+            group.note = "定制ID=" + d.sku + "\n文字=" + d.text + "\n字体=" + (usedFallbackFont ? d.fontPS + " → 回退 " + mainFont.name : d.fontPS) + "\n颜色=" + d.colorHex + "\n图片=" + it.file.path + (itemNote ? "\n提示=" + itemNote : "");
             var placed = st.doc.placedItems.add(); placed.move(group, ElementPlacement.PLACEATEND); placed.file = new File(it.file.path);
             var iw0 = placed.width, ih0 = placed.height;
             if (!(iw0 > 0 && ih0 > 0)) { throw new Error("图片尺寸无效。"); }
@@ -642,12 +658,12 @@ function CaptionReaderFactory(core, script) {
             st.cursorX += gw + st.spacing;
             if (st.cursorY - gh < st.rowBottom) { st.rowBottom = st.cursorY - gh; }
             st.rowCount++;
-            rec = { name: fileName, id: d.sku, text: d.text, status: "成功", font: d.fontPS, fontName: d.fontName, color: d.colorHex, fontSize: preSize * totalScale, textWmm: preTextW * totalScale / mm, maxTextWmm: maxTextW * totalScale / mm, groupWmm: gw / mm, groupHmm: gh / mm, reason: "" };
+            rec = { name: fileName, id: d.sku, text: d.text, status: "成功", font: usedFallbackFont ? mainFont.name : d.fontPS, fontName: d.fontName, color: d.colorHex, fontSize: preSize * totalScale, textWmm: preTextW * totalScale / mm, maxTextWmm: maxTextW * totalScale / mm, groupWmm: gw / mm, groupHmm: gh / mm, reason: itemNote };
             st.ok++;
         } catch (eItem) {
             if (group) { try { group.remove(); } catch (ign1) { } }
             st.failed++;
-            rec = { name: fileName, id: d.sku ? d.sku : "", text: d.text ? d.text : "", status: "失败", font: d.fontPS ? d.fontPS : "", fontName: d.fontName ? d.fontName : "", color: d.colorHex ? d.colorHex : "", fontSize: 0, textWmm: 0, maxTextWmm: 0, groupWmm: 0, groupHmm: 0, reason: String(eItem.message || eItem) };
+            rec = { name: fileName, id: d.sku ? d.sku : "", text: d.text ? d.text : "", status: "失败", font: d.fontPS ? d.fontPS : "", fontName: d.fontName ? d.fontName : "", color: d.colorHex ? d.colorHex : "", fontSize: 0, textWmm: 0, maxTextWmm: 0, groupWmm: 0, groupHmm: 0, reason: (itemNote ? itemNote + "；" : "") + String(eItem.message || eItem) };
             batchDebug(st, "item " + j + " FAILED: " + String(eItem.message || eItem) + " line " + eItem.line);
         }
         st.records.push(rec);
@@ -693,10 +709,30 @@ function CaptionReaderFactory(core, script) {
             var png = new ExportOptionsPNG24(); png.artBoardClipping = true; png.transparency = false; png.horizontalScale = 28; png.verticalScale = 28;
             st.doc.exportFile(new File(outDir + "/配字预览_" + ts + ".png"), ExportType.PNG24, png);
         } catch (ign6) { }
+        // 保存成功后关闭本次生成的文档，释放文档内存，避免上一轮的大文档一直留在 Illustrator 里导致下一轮越来越卡
+        var closedCreatedDoc = false;
+        if (aiPath) {
+            try {
+                try { st.doc.selection = null; } catch (ignSelClear) { }
+                st.doc.close(SaveOptions.DONOTSAVECHANGES);
+                closedCreatedDoc = true;
+            } catch (eCloseCreatedDoc) { batchDebug(st, "close created doc failed: " + String(eCloseCreatedDoc.message || eCloseCreatedDoc)); }
+            try { if (st.prevActiveDoc && st.prevActiveDoc !== st.doc && st.prevActiveDoc.typename === "Document") { app.activeDocument = st.prevActiveDoc; } } catch (ignBackPrev) { }
+            st.doc = null;
+        }
+        var fallbackCount = 0, defaultTextCount = 0;
+        for (j = 0; j < records.length; j++) {
+            if (records[j].status === "成功" && records[j].reason && records[j].reason.indexOf("原字体缺失") >= 0) { fallbackCount++; }
+            if (records[j].status === "成功" && records[j].reason && records[j].reason.indexOf("原文为空") >= 0) { defaultTextCount++; }
+        }
         var failText = [];
         for (j = 0; j < records.length && failText.length < 8; j++) { if (records[j].status === "失败") { failText.push(records[j].name + " " + records[j].reason); } }
-        return "成功：" + ok + "，失败：" + failed + "，跳过：" + skipped.length + "（含缺图 " + plan.missingImages.length + " 单）\n" +
-               "AI：" + (aiPath || ("保存失败：" + saveErr)) + "\n报告：" + reportFile.fsName + "\n" + (failText.length ? ("失败项：" + failText.join("；")) : "");
+        return "成功：" + ok + "，失败：" + failed + "，跳过：" + skipped.length + "（含缺图 " + plan.missingImages.length + " 单）" +
+               (fallbackCount ? "\n字体：缺字体 " + fallbackCount + " 单已用回退字体生成（可完成后在 AI 中修改）。" : "") +
+               (defaultTextCount ? "\n默认文字：文字为空 " + defaultTextCount + " 单已用「" + DEFAULTS.placeholderText + "」生成（可完成后在 AI 中修改）。" : "") +
+               "\nAI：" + (aiPath || ("保存失败：" + saveErr)) + "\n报告：" + reportFile.fsName +
+               (closedCreatedDoc ? "\n已自动关闭保存好的输出文档，释放内存，下一轮更顺畅。" : "") +
+               "\n" + (failText.length ? ("失败项：" + failText.join("；")) : "");
     }
 
     function runBatch(cfg) {
@@ -728,7 +764,7 @@ function CaptionReaderFactory(core, script) {
         if ($.global.__FridgeCaptionCancel) { cancelCaptionState(st); return "CANCELLED"; }
         try {
             if (st.idx < st.todo.length) {
-                try { if ($.global.__FridgeCaptionProgress) { $.global.__FridgeCaptionProgress("正在配字并排版 " + (st.idx + 1) + "/" + st.todo.length + "：" + baseNameOf(st.todo[st.idx].file.fsName)); } } catch (ignProg1) { }
+                try { if ($.global.__FridgeCaptionProgress) { $.global.__FridgeCaptionProgress("正在配字并排版 " + (st.idx + 1) + "/" + st.todo.length + "：" + (st.todo[st.idx].file.name || baseNameOf(st.todo[st.idx].file.path))); } } catch (ignProg1) { }
                 processBatchItem(st, st.idx);
                 st.idx++;
                 if ($.global.__FridgeCaptionCancel) { cancelCaptionState(st); return "CANCELLED"; }
@@ -950,7 +986,7 @@ function CaptionReaderFactory(core, script) {
                 if (shown < 300) {
                     row = preview.add("item");
                     var cells = [
-                        baseNameOf(items[i].file.fsName),
+                        (items[i].file.name || baseNameOf(items[i].file.path)),
                         items[i].match.sku || "",
                         items[i].match.data ? items[i].match.data.text : (items[i].reason || ""),
                         items[i].match.data ? items[i].match.data.fontPS : "",
@@ -970,14 +1006,16 @@ function CaptionReaderFactory(core, script) {
                     shown++;
                 }
             }
-            status.text = "Excel「" + baseNameOf(xlsxStr) + "」" + plan.data.orders.length + " 单；图片 " + items.length + " 张；可配 " + plan.matched + " 张（每张图各做一个成品）；缺图 " + plan.missingImages.length + " 单；未匹配/异常 " + (items.length - plan.matched) + " 张；缺字体 " + plan.missingFonts.length + " 个。";
-            var errs = [];
-            for (i = 0; i < plan.missingFonts.length; i++) { errs.push("缺字体：" + plan.missingFonts[i]); }
+            status.text = "Excel「" + baseNameOf(xlsxStr) + "」" + plan.data.orders.length + " 单；图片 " + items.length + " 张；可配 " + plan.matched + " 张（每张图各做一个成品）；缺图 " + plan.missingImages.length + " 单；未匹配/异常 " + (items.length - plan.matched) + " 张；缺字体 " + plan.missingFonts.length + " 个；默认文字 " + plan.defaultTextOrders.length + " 单。";
+            var errs = [], notes = [];
+            for (i = 0; i < plan.missingFonts.length; i++) { notes.push("缺字体（仅提醒，将用回退字体生成）：" + plan.missingFonts[i]); }
+            for (i = 0; i < plan.defaultTextOrders.length && i < 6; i++) { notes.push("文字为空，已用默认文字「" + DEFAULTS.placeholderText + "」：" + plan.defaultTextOrders[i].sku); }
+            if (plan.missingFonts.length) { notes.push("缺字体不影响开始：生成时自动用回退字体「" + DEFAULTS.fallbackFont + "」，完成后可在 AI 中修改。"); }
             for (i = 0; i < plan.missingImages.length && errs.length < 8; i++) { errs.push("缺图：" + plan.missingImages[i].sku + " " + plan.missingImages[i].text); }
-            for (i = 0; i < items.length && errs.length < 12; i++) { if (items[i].status !== "matched" && items[i].status !== "copy") { errs.push(baseNameOf(items[i].file.fsName) + "：" + (items[i].reason || "未匹配")); } }
-            if (errs.length) { errorBox.text = errs.join("\n"); }
+            for (i = 0; i < items.length && errs.length < 12; i++) { if (items[i].status !== "matched" && items[i].status !== "copy") { errs.push((items[i].file.name || baseNameOf(items[i].file.path)) + "：" + (items[i].reason || "未匹配")); } }
+            var allMsgs = errs.concat(notes);
+            if (allMsgs.length) { errorBox.text = allMsgs.join("\n"); }
             if (!plan.matched) { errorBox.text = (errorBox.text ? errorBox.text + "\n" : "") + "没有可配对的图片，请检查文件名里是否含 Excel 中的定制SKU。"; return; }
-            if (plan.missingFonts.length) { errorBox.text = (errorBox.text ? errorBox.text + "\n" : "") + "缺字体时无法开始，请安装缺失字体并重启 AI。"; return; }
             btnRun.enabled = true;
         } catch (e) { status.text = "预览失败。"; errorBox.text = String(e.message || e); }
     }
