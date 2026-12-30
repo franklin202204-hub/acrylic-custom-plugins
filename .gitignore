@@ -1,0 +1,15 @@
+# Release archives (uploaded to GitHub Releases)
+*.zip
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+
+# Local test / temp
+*.tmp
+*.log
+*.bak
+.test-output/
