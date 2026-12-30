@@ -824,6 +824,32 @@ function CaptionReaderFactory(core, script) {
         return new Folder(chosen);
     }
 
+    function launchCaptionHostWindow() {
+        var tempDir = Folder.temp;
+        var stamp = new Date().getTime() + "_" + Math.floor(Math.random() * 1000000);
+        var bootJsx = new File(tempDir.fsName + "/FridgeCaptionHost_" + stamp + ".jsx");
+        var bootVbs = new File(tempDir.fsName + "/FridgeCaptionHost_" + stamp + ".vbs");
+        var selfPath = new File($.fileName).fsName.replace(/\\/g, "/");
+        var jsCode = "$.global.__FridgeCaptionHostBoot = true;\ntry {\n    $.evalFile(new File(\"" + selfPath.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + "\"));\n} finally {\n    $.global.__FridgeCaptionHostBoot = false;\n}\n";
+        bootJsx.encoding = "UTF-8";
+        if (!bootJsx.open("w")) { throw new Error("无法写入界面启动文件。"); }
+        try { bootJsx.write(jsCode); } finally { bootJsx.close(); }
+        var vbsCode = "Option Explicit\r\nOn Error Resume Next\r\nDim app, fso\r\nSet app = CreateObject(\"Illustrator.Application\")\r\nIf Err.Number = 0 Then\r\n  app.DoJavaScriptFile \"" + String(bootJsx.fsName).replace(/"/g, '""') + "\"\r\nEnd If\r\nSet fso = CreateObject(\"Scripting.FileSystemObject\")\r\nfso.DeleteFile \"" + String(bootJsx.fsName).replace(/"/g, '""') + "\", True\r\nfso.DeleteFile WScript.ScriptFullName, True\r\n";
+        bootVbs.encoding = "UTF-8";
+        if (!bootVbs.open("w")) { throw new Error("无法写入界面启动脚本。"); }
+        try { bootVbs.write(vbsCode); } finally { bootVbs.close(); }
+        var launched = false;
+        try { launched = bootVbs.execute(); } catch (eLaunch) { launched = false; }
+        if (!launched) { throw new Error("无法启动插件窗口宿主进程。"); }
+    }
+    // 拖入 Illustrator 时脚本在临时引擎中运行，非模态面板会在脚本返回后被销毁；交给 COM 主引擎打开并常驻
+    if (!$.global.__FridgeCaptionHostBoot) {
+        try { $.global.__FridgeCaptionHostBoot = false; } catch (ignHB0) { }
+        try { launchCaptionHostWindow(); } catch (eHost) { alert("插件启动失败：" + String(eHost.message || eHost)); }
+        return;
+    }
+    $.global.__FridgeCaptionHostBoot = false;
+
     // ---------------- UI ----------------
     // 用非模态 palette，窗口保留时不会锁住 Illustrator / 其他软件，可继续操作
     // 关闭旧窗口前先摘掉它的 onClose，避免旧窗口的关闭回调把新窗口的全局引用清空后导致“闪一下就没了”

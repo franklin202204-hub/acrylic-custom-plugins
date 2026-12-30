@@ -73,7 +73,7 @@
 
 - 源码在 `main` 分支维护，ZIP 安装包挂在 GitHub Releases，不提交到源码树。
 - `main` 分支受保护，外部贡献请走 Fork → 新建分支 → Pull Request，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
-- 当前版本：`v1.0.2`（包含图片配字 v2.0、轮廓刀版 v1.1、成品框架 v1.0；修复窗口关闭响应、文件夹选择默认路径与配字读取速度）。
+- 当前版本：`v1.0.3`（包含图片配字 v2.0、轮廓刀版 v1.1、成品框架 v1.0；修复把 JSX 直接拖进 Illustrator 时面板一闪而过的问题：拖入交由 Illustrator 主引擎承载窗口，面板可保持显示并正常执行任务）。
 
 ## 许可证
 
