@@ -572,101 +572,198 @@
     }
 
     // ---------------- 批量执行 ----------------
-    function runBatch(cfg, hooks) {
+    function createOutlineState(cfg, hooks) {
         hooks = hooks || {};
-        var progress = hooks.onProgress || function () { };
-        var oldLevel = app.userInteractionLevel;
-        var inputDoc = null, results = [], failures = [];
-        var cutAiFile = null;
+        var st = { cfg: cfg, hooks: hooks, results: [], failures: [], groups: [], idx: 0, total: 0, scratchClosed: false, uiRestored: false };
+        st.progress = hooks.onProgress || function () { };
+        st.oldLevel = app.userInteractionLevel;
+        loadVectorOps();
+        var activeBefore = null;
+        try { activeBefore = app.activeDocument; } catch (ignActiveBefore) { }
+        st.activeBefore = activeBefore;
+        st.inputDoc = resolveInputDoc(cfg.aiPath, activeBefore);
+        st.openedInput = (activeBefore === null || activeBefore === undefined || st.inputDoc !== activeBefore);
+        activateDoc(st.inputDoc);
+
+        var outFolder = new Folder(cfg.outDir);
+        if (!outFolder.exists && !outFolder.create()) { throw Error("无法创建输出文件夹：" + outFolder.fsName); }
+        st.outFolder = outFolder;
+        st.groups = collectProducts(st.inputDoc);
+        if (!st.groups.length) { throw Error("AI 里没有找到配字成品组（应为图层顶层、名称以「定制ID_」开头的图文组）。"); }
+        st.total = st.groups.length;
+
+        app.userInteractionLevel = UserInteractionLevel.DONTDISPLAYALERTS;
+        if (scratchDoc) { try { scratchDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (closeErr) { } scratchDoc = null; }
+        scratchDoc = app.documents.add(DocumentColorSpace.RGB);
+        st.progress("检测投影展开基准偏移…");
+        shadowShiftPt = measureShadowShift();
+        return st;
+    }
+
+    function processOutlineGroup(st, i) {
+        var cfg = st.cfg, total = st.total;
+        var g = st.groups[i], sku = skuOf(g), t0 = nowMs(), res = null, targetPt;
+        st.progress("正在处理 " + (i + 1) + "/" + total + "：" + sku + " · 准备中");
         try {
-            loadVectorOps();
-            var activeBefore = app.activeDocument;
-            inputDoc = resolveInputDoc(cfg.aiPath, activeBefore);
-            activateDoc(inputDoc);
-
-            var outFolder = new Folder(cfg.outDir);
-            if (!outFolder.exists && !outFolder.create()) { throw Error("无法创建输出文件夹：" + outFolder.fsName); }
-            var groups = collectProducts(inputDoc);
-            if (!groups.length) { throw Error("AI 里没有找到配字成品组（应为图层顶层、名称以「定制ID_」开头的图文组）。"); }
-
-            app.userInteractionLevel = UserInteractionLevel.DONTDISPLAYALERTS;
-            if (scratchDoc) { try { scratchDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (closeErr) { } scratchDoc = null; }
-            scratchDoc = app.documents.add(DocumentColorSpace.RGB);
-            progress("检测投影展开基准偏移…");
-            shadowShiftPt = measureShadowShift();
-
-            var total = groups.length, i, g, sku, t0, res, targetPt;
-            for (i = 0; i < total; i++) {
-                g = groups[i]; sku = skuOf(g); t0 = nowMs();
-                progress("正在处理 " + (i + 1) + "/" + total + "：" + sku + " · 准备中");
-                try {
-                    res = traceGroup(inputDoc, g, cfg, (function (idx, currentName) {
-                        return function (text) { progress("正在处理 " + (idx + 1) + "/" + total + "：" + currentName + " · " + text); };
-                    })(i, sku));
-                    var sb = g.geometricBounds;
-                    res.group = g;
-                    res.sku = sku;
-                    res.sourceName = String(g.name);
-                    res.ms = nowMs() - t0;
-                    res.sourceLongestMM = Math.max(sb[2] - sb[0], sb[1] - sb[3]) * 25.4 / 72;
-                    targetPt = Number(cfg.targetMM) > 0 ? Number(cfg.targetMM) * mm : 0;
-                    res.scale = 1;
-                    if (cfg.autoFit && targetPt > 0) {
-                        res.scale = targetPt / res.cutLongestPt;
-                        if (!isFinite(res.scale) || res.scale < 0.2 || res.scale > 5) {
-                            throw Error("轮廓最长边 " + (res.cutLongestPt * 25.4 / 72).toFixed(2) + "mm 与目标差距过大，已停止此项");
-                        }
-                    }
-                    results.push(res);
-                } catch (itemErr) {
-                    failures.push({ sku: sku, sourceName: String(g.name), reason: fallbackMessage(itemErr), ms: nowMs() - t0 });
+            res = traceGroup(st.inputDoc, g, cfg, (function (idx, currentName) {
+                return function (text) { st.progress("正在处理 " + (idx + 1) + "/" + total + "：" + currentName + " · " + text); };
+            })(i, sku));
+            var sb = g.geometricBounds;
+            res.group = g;
+            res.sku = sku;
+            res.sourceName = String(g.name);
+            res.ms = nowMs() - t0;
+            res.sourceLongestMM = Math.max(sb[2] - sb[0], sb[1] - sb[3]) * 25.4 / 72;
+            targetPt = Number(cfg.targetMM) > 0 ? Number(cfg.targetMM) * mm : 0;
+            res.scale = 1;
+            if (cfg.autoFit && targetPt > 0) {
+                res.scale = targetPt / res.cutLongestPt;
+                if (!isFinite(res.scale) || res.scale < 0.2 || res.scale > 5) {
+                    throw Error("轮廓最长边 " + (res.cutLongestPt * 25.4 / 72).toFixed(2) + "mm 与目标差距过大，已停止此项");
                 }
             }
-
-            var ts = timestamp(), base = stem(inputDoc.name);
-            // 添加刀线到图文 AI（原文件不覆盖，另存为带刀线副本）
-            if (results.length) {
-                progress("正在写入刀线并另存 AI…");
-                activateDoc(inputDoc);
-                try { inputDoc.layers.getByName(CUT_LAYER_NAME).remove(); } catch (ignoreRemove) { }
-                var cutLayer = inputDoc.layers.add();
-                cutLayer.name = CUT_LAYER_NAME;
-                inputDoc.activeLayer = cutLayer;
-                for (i = 0; i < results.length; i++) {
-                    res = results[i];
-                    if (Math.abs(res.scale - 1) > 0.000001) {
-                        res.group.resize(res.scale * 100, res.scale * 100, true, true, true, true, res.scale * 100, Transformation.CENTER);
-                    }
-                    var gb2 = res.group.geometricBounds;
-                    var gc = [(gb2[0] + gb2[2]) / 2, (gb2[1] + gb2[3]) / 2];
-                    var targetCenter = [gc[0] + res.delta[0] * res.scale, gc[1] + res.delta[1] * res.scale];
-                    res.path = writeCutline(cutLayer, "刀线_" + res.sku, res.nodes, res.cutCenter, res.scale, targetCenter);
-                    res.finalCenter = targetCenter;
-                    res.bounds = res.path.geometricBounds;
-                }
-                inputDoc.selection = null;
-                app.redraw();
-
-                var saveOpt = new IllustratorSaveOptions();
-                saveOpt.pdfCompatible = true;
-                saveOpt.embedLinkedFiles = true;
-                cutAiFile = new File(outFolder.fsName + "/" + base + "_带刀线_" + ts + ".ai");
-                inputDoc.saveAs(cutAiFile, saveOpt);
-                activateDoc(inputDoc);
-            }
-
-            var out = {
-                ok: true, total: total, success: results.length, failed: failures.length,
-                cutAi: cutAiFile ? cutAiFile.fsName : "",
-                outDir: outFolder.fsName, failures: failures
-            };
-            out.summary = buildSummary(out);
-            return out;
-        } finally {
-            try { if (scratchDoc) { scratchDoc.close(SaveOptions.DONOTSAVECHANGES); scratchDoc = null; } } catch (closeScratch) { }
-            try { app.userInteractionLevel = oldLevel; } catch (restoreErr) { }
+            st.results.push(res);
+        } catch (itemErr) {
+            st.failures.push({ sku: sku, sourceName: String(g.name), reason: fallbackMessage(itemErr), ms: nowMs() - t0 });
         }
     }
+
+    function finishOutline(st) {
+        var cfg = st.cfg, inputDoc = st.inputDoc, results = st.results, failures = st.failures, total = st.total;
+        var progress = st.progress, cutAiFile = null, i, res;
+        var ts = timestamp(), base = stem(inputDoc.name);
+        if (results.length) {
+            progress("正在写入刀线并另存 AI…");
+            activateDoc(inputDoc);
+            try { inputDoc.layers.getByName(CUT_LAYER_NAME).remove(); } catch (ignoreRemove) { }
+            var cutLayer = inputDoc.layers.add();
+            cutLayer.name = CUT_LAYER_NAME;
+            inputDoc.activeLayer = cutLayer;
+            for (i = 0; i < results.length; i++) {
+                res = results[i];
+                if (Math.abs(res.scale - 1) > 0.000001) {
+                    res.group.resize(res.scale * 100, res.scale * 100, true, true, true, true, res.scale * 100, Transformation.CENTER);
+                }
+                var gb2 = res.group.geometricBounds;
+                var gc = [(gb2[0] + gb2[2]) / 2, (gb2[1] + gb2[3]) / 2];
+                var targetCenter = [gc[0] + res.delta[0] * res.scale, gc[1] + res.delta[1] * res.scale];
+                res.path = writeCutline(cutLayer, "刀线_" + res.sku, res.nodes, res.cutCenter, res.scale, targetCenter);
+                res.finalCenter = targetCenter;
+                res.bounds = res.path.geometricBounds;
+            }
+            inputDoc.selection = null;
+            app.redraw();
+            var saveOpt = new IllustratorSaveOptions();
+            saveOpt.pdfCompatible = true;
+            saveOpt.embedLinkedFiles = true;
+            cutAiFile = new File(st.outFolder.fsName + "/" + base + "_带刀线_" + ts + ".ai");
+            inputDoc.saveAs(cutAiFile, saveOpt);
+            activateDoc(inputDoc);
+        }
+        var out = {
+            ok: true, total: total, success: results.length, failed: failures.length,
+            cutAi: cutAiFile ? cutAiFile.fsName : "",
+            outDir: st.outFolder.fsName, failures: failures
+        };
+        out.summary = buildSummary(out);
+        return out;
+    }
+
+    function cleanupOutlineScratch(st) {
+        if (!st || st.scratchClosed) { return; }
+        st.scratchClosed = true;
+        try { if (scratchDoc) { scratchDoc.close(SaveOptions.DONOTSAVECHANGES); scratchDoc = null; } } catch (closeScratch) { }
+    }
+    function restoreOutlineUI(st) {
+        if (!st || st.uiRestored) { return; }
+        st.uiRestored = true;
+        try { if (st.oldLevel !== null && st.oldLevel !== undefined) { app.userInteractionLevel = st.oldLevel; } } catch (restoreErr) { }
+    }
+    function abortOutlineState(st) {
+        cleanupOutlineScratch(st);
+        restoreOutlineUI(st);
+        try {
+            if (st && st.openedInput && st.inputDoc) { st.inputDoc.close(SaveOptions.DONOTSAVECHANGES); }
+        } catch (closeOpenedInput) { }
+        try { if (st && st.activeBefore && st.activeBefore !== st.inputDoc) { app.activeDocument = st.activeBefore; } } catch (activatePrev) { }
+    }
+
+    function runBatch(cfg, hooks) {
+        hooks = hooks || {};
+        var st = createOutlineState(cfg, hooks);
+        try {
+            for (var i = 0; i < st.total; i++) { processOutlineGroup(st, i); }
+            return finishOutline(st);
+        } finally {
+            cleanupOutlineScratch(st);
+            restoreOutlineUI(st);
+        }
+    }
+
+    function prepareOutline(cfg) {
+        var hooks = {
+            onProgress: function (text) {
+                try { if ($.global.__FRIDGE_OUTLINE_PROGRESS) { $.global.__FRIDGE_OUTLINE_PROGRESS(text); } } catch (ignOutlineProg) { }
+            }
+        };
+        var beforeDocs = [], beforeActive = null, beforeLevel = null, i;
+        try { for (i = 0; i < app.documents.length; i++) { beforeDocs.push(app.documents[i]); } } catch (ignBDocs) { }
+        try { beforeActive = app.activeDocument; } catch (ignBActive) { }
+        try { beforeLevel = app.userInteractionLevel; } catch (ignBLevel) { }
+        var st = null;
+        try {
+            st = createOutlineState(cfg, hooks);
+        } catch (ePrep) {
+            try {
+                for (i = app.documents.length - 1; i >= 0; i--) {
+                    var dd = app.documents[i], wasOld = false;
+                    for (var bj = 0; bj < beforeDocs.length; bj++) { if (beforeDocs[bj] === dd) { wasOld = true; break; } }
+                    if (!wasOld) { try { dd.close(SaveOptions.DONOTSAVECHANGES); } catch (ignCloseNew) { } }
+                }
+            } catch (ignCleanPrep) { }
+            try { if (beforeActive && beforeActive.typename === "Document") { app.activeDocument = beforeActive; } } catch (ignActPrep) { }
+            try { if (beforeLevel !== null && beforeLevel !== undefined) { app.userInteractionLevel = beforeLevel; } } catch (ignLvlPrep) { }
+            throw ePrep;
+        }
+        $.global.__FRIDGE_OUTLINE_STATE = st;
+        $.global.__FRIDGE_OUTLINE_CANCEL = false;
+        $.global.__FRIDGE_OUTLINE_JOB_RESULT = "";
+        try { if ($.global.__FRIDGE_OUTLINE_PROGRESS) { $.global.__FRIDGE_OUTLINE_PROGRESS("正在准备轮廓刀版任务…"); } } catch (ignPrepProg) { }
+    }
+    function cancelOutlineState(st) {
+        abortOutlineState(st);
+        $.global.__FRIDGE_OUTLINE_STATE = null;
+        $.global.__FRIDGE_OUTLINE_JOB_RESULT = "CANCELLED";
+    }
+    function stepOutline() {
+        var st = $.global.__FRIDGE_OUTLINE_STATE;
+        if (!st) { return "DONE"; }
+        if ($.global.__FRIDGE_OUTLINE_CANCEL) { cancelOutlineState(st); return "CANCELLED"; }
+        try {
+            if (st.idx < st.total) {
+                st.progress("正在处理 " + (st.idx + 1) + "/" + st.total + "：" + skuOf(st.groups[st.idx]) + " · 准备中");
+                processOutlineGroup(st, st.idx);
+                st.idx++;
+                if ($.global.__FRIDGE_OUTLINE_CANCEL) { cancelOutlineState(st); return "CANCELLED"; }
+                return "WORK";
+            }
+            st.progress("正在写入刀线并另存 AI…");
+            var r = finishOutline(st);
+            cleanupOutlineScratch(st);
+            restoreOutlineUI(st);
+            $.global.__FRIDGE_OUTLINE_JOB_RESULT = r.ok ? ("OK\n" + r.summary) : ("FAILED\n" + r.summary);
+            $.global.__FRIDGE_OUTLINE_STATE = null;
+            return "DONE";
+        } catch (e) {
+            abortOutlineState(st);
+            $.global.__FRIDGE_OUTLINE_STATE = null;
+            $.global.__FRIDGE_OUTLINE_JOB_RESULT = "ERR " + fallbackMessage(e);
+            return "ERR";
+        }
+    }
+
+    $.global.__FRIDGE_OUTLINE_PREPARE = prepareOutline;
+    $.global.__FRIDGE_OUTLINE_STEP = stepOutline;
 
     // ---------------- 测试入口 ----------------
     // 只有后台任务刚设置的静默标记才生效（带时间戳，10 秒内）；旧的残留标记不会再把正常启动挡掉
@@ -682,11 +779,79 @@
     if (outlineSilentRun) {
         $.global.__FRIDGE_OUTLINE_RUN = function (cfg) {
             try {
-                var r = runBatch(cfg, null);
+                var hooks = {
+                    onProgress: function (text) {
+                        try { if ($.global.__FRIDGE_OUTLINE_PROGRESS) { $.global.__FRIDGE_OUTLINE_PROGRESS(text); } } catch (ignOutlineProg) { }
+                    }
+                };
+                var r = runBatch(cfg, hooks);
                 return r.ok ? ("OK\n" + r.summary) : ("FAILED\n" + r.summary);
             } catch (e) { return "ERR " + fallbackMessage(e); }
         };
         return;
+    }
+
+    // ---------------- 原生文件夹选择框（默认打开当前输入框里的路径） ----------------
+    function pickFolderDialog(title, startDir) {
+        var dir = new Folder(Folder.temp.fsName + "/FridgePick_" + new Date().getTime() + "_" + Math.floor(Math.random() * 1000000));
+        if (!dir.create()) { throw Error("无法创建临时目录。"); }
+        function psq(s) { return "'" + String(s).replace(/'/g, "''") + "'"; }
+        function vbq(s) { return String(s).replace(/"/g, '""'); }
+        function readOut(path) { var rf = new File(path); rf.encoding = "UTF-8"; if (!rf.open("r")) { return ""; } try { return rf.read(); } finally { rf.close(); } }
+        function clean(d) {
+            try {
+                var list = d.getFiles();
+                if (list) { for (var i = 0; i < list.length; i++) { try { if (list[i] instanceof Folder) { clean(list[i]); } else { list[i].remove(); } } catch (ignRm) { } } }
+                d.remove();
+            } catch (ignRmDir) { }
+        }
+        var resultFile = new File(dir.fsName + "/result.txt");
+        var doneFile = new File(dir.fsName + "/done");
+        var start = trim(startDir || "");
+        var lines = [
+            "$ErrorActionPreference = 'Stop'",
+            "Add-Type -AssemblyName System.Windows.Forms",
+            "Add-Type -AssemblyName System.Drawing",
+            "$owner = New-Object System.Windows.Forms.Form",
+            "$owner.TopMost = $true",
+            "$owner.ShowInTaskbar = $false",
+            "$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None",
+            "$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual",
+            "$pt = [System.Windows.Forms.Cursor]::Position",
+            "$owner.Location = New-Object System.Drawing.Point($pt.X, $pt.Y)",
+            "$owner.Size = New-Object System.Drawing.Size(1, 1)",
+            "$owner.Show()",
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog",
+            "$d.Description = " + psq(title),
+            "$d.ShowNewFolderButton = $true",
+            "$start = (" + psq(start) + ").Trim().Replace('/', '\\')",
+            "if ($start -and (Test-Path -LiteralPath $start)) { $d.SelectedPath = $start }",
+            "$r = $d.ShowDialog($owner)",
+            "$owner.Close()",
+            "$val = ''",
+            "if ($r -eq [System.Windows.Forms.DialogResult]::OK) { $val = $d.SelectedPath }",
+            "[System.IO.File]::WriteAllText(" + psq(resultFile.fsName) + ", $val, (New-Object System.Text.UTF8Encoding($false)))"
+        ];
+        var psFile = new File(dir.fsName + "/pick.ps1"); psFile.encoding = "UTF-8";
+        if (!psFile.open("w")) { clean(dir); throw Error("无法创建文件夹选择脚本。"); }
+        psFile.write("\uFEFF" + lines.join("\r\n")); psFile.close();
+        var vbsFile = new File(dir.fsName + "/launch.vbs"); vbsFile.encoding = "UTF-8";
+        if (!vbsFile.open("w")) { clean(dir); throw Error("无法创建文件夹选择启动器。"); }
+        vbsFile.write("Option Explicit\r\nOn Error Resume Next\r\nDim ws, fso, f\r\nSet ws = CreateObject(\"WScript.Shell\")\r\nws.Run \"powershell.exe -NoLogo -NoProfile -NonInteractive -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File \"\"" + vbq(psFile.fsName) + "\"\"\", 0, True\r\nSet fso = CreateObject(\"Scripting.FileSystemObject\")\r\nSet f = fso.CreateTextFile(\"" + vbq(doneFile.fsName) + "\", True)\r\nf.Close\r\n");
+        vbsFile.close();
+        var launched = false;
+        try { launched = vbsFile.execute(); } catch (ignLaunch) { launched = false; }
+        if (!launched) { clean(dir); throw Error("无法打开文件夹选择窗口。"); }
+        var started = new Date().getTime();
+        while (!doneFile.exists) {
+            if (new Date().getTime() - started > 600000) { clean(dir); throw Error("文件夹选择超时。"); }
+            $.sleep(50);
+        }
+        var chosen = "";
+        try { chosen = trim(readOut(resultFile.fsName)); } catch (ignReadRes) { chosen = ""; }
+        clean(dir);
+        if (!chosen) { return null; }
+        return new Folder(chosen);
     }
 
     // ---------------- UI（非模态，运行后保留并可继续操作） ----------------
@@ -819,16 +984,31 @@
         refreshAIInfo(); savePrefsFromUI(); errorBox.text = "";
     };
     btnChooseOut.onClick = function () {
+        var cur = trim(inpOut.text), startDir = "";
         try {
-            var cur = trim(inpOut.text);
-            if (cur) { var d = new Folder(cur); if (d.exists) { Folder.current = d; } else if (d.parent && d.parent.exists) { Folder.current = d.parent; } }
+            if (cur) {
+                var d = new Folder(cur);
+                if (d.exists) { startDir = d.fsName; }
+                else if (d.parent && d.parent.exists) { startDir = d.parent.fsName; }
+            }
+            if (!startDir) {
+                var ai = trim(inpAI.text);
+                if (ai && new File(ai).parent && new File(ai).parent.exists) { startDir = new File(ai).parent.fsName; }
+            }
         } catch (e2) { }
-        var f = Folder.selectDialog("选择输出文件夹");
+        var f = null;
+        try { f = pickFolderDialog("选择输出文件夹", startDir); }
+        catch (ePick) { try { f = Folder.selectDialog("选择输出文件夹"); } catch (ePick2) { f = null; } }
         if (!f) { return; }
         inpOut.text = f.fsName; savePrefsFromUI(); errorBox.text = "";
     };
-    btnClose.onClick = function () { win.close(); };
-    win.onClose = function () { try { if ($.global.__FRIDGE_OUTLINE_WIN === win) { $.global.__FRIDGE_OUTLINE_WIN = null; } } catch (ignoreCloseCb) { } };
+    btnClose.onClick = function () {
+        try { $.global.__FRIDGE_OUTLINE_CANCEL = true; } catch (ignCloseCancelBtn) { }
+        try { $.global.__FRIDGE_OUTLINE_WIN = null; } catch (ignCloseG) { }
+        try { win.onClose = null; } catch (ignCloseCb2) { }
+        try { win.close(); } catch (ignCloseErr) { }
+    };
+    win.onClose = function () { try { $.global.__FRIDGE_OUTLINE_CANCEL = true; } catch (ignoreCloseCancel) { } try { if ($.global.__FRIDGE_OUTLINE_WIN === win) { $.global.__FRIDGE_OUTLINE_WIN = null; } } catch (ignoreCloseCb) { } try { win.onClose = null; } catch (ignoreCloseSelf) { } return true; };
 
     function numField(txt, label, min, max) {
         var v = Number(trim(txt));
@@ -837,19 +1017,24 @@
     }
     function completeOutlineJob(raw, isErr) {
         var msg = String(raw === undefined || raw === null ? "" : raw).replace(/^\s+|\s+$/g, "");
-        var bad = isErr || msg.indexOf("ERR") === 0 || msg.indexOf("FAILED") === 0;
-        if (bad) {
-            msg = msg.replace(/^(ERR|FAILED)\s*/, "");
-            status.text = "生成中断";
-            errorBox.text = msg;
-        } else {
-            msg = msg.replace(/^OK\s*/, "");
-            status.text = "处理完成。窗口保留，可继续调整或关闭。";
-            errorBox.text = msg;
-        }
         try { $.global.__FRIDGE_OUTLINE_JOB_DONE = null; } catch (ignClearDone) { }
-        btnRun.enabled = true; btnClose.enabled = true; btnUseActive.enabled = true; btnChooseAI.enabled = true; btnChooseOut.enabled = true;
-        try { win.update(); } catch (ignWU) { }
+        try { $.global.__FRIDGE_OUTLINE_PROGRESS = null; } catch (ignClearProg) { }
+        try { $.global.__FRIDGE_OUTLINE_STATE = null; } catch (ignClearState) { }
+        if (msg === "CANCELLED") { return; }
+        var bad = isErr || msg.indexOf("ERR") === 0 || msg.indexOf("FAILED") === 0;
+        try {
+            if (bad) {
+                msg = msg.replace(/^(ERR|FAILED)\s*/, "");
+                status.text = "生成中断";
+                errorBox.text = msg;
+            } else {
+                msg = msg.replace(/^OK\s*/, "");
+                status.text = "处理完成。窗口保留，可继续调整或关闭。";
+                errorBox.text = msg;
+            }
+            btnRun.enabled = true; btnClose.enabled = true; btnUseActive.enabled = true; btnChooseAI.enabled = true; btnChooseOut.enabled = true;
+            win.update();
+        } catch (ignUpdClosed) { }
     }
     btnRun.onClick = function () {
         try {
@@ -871,7 +1056,7 @@
             };
             savePrefsFromUI();
             errorBox.text = "";
-            btnRun.enabled = false; btnClose.enabled = false; btnUseActive.enabled = false; btnChooseAI.enabled = false; btnChooseOut.enabled = false;
+            btnRun.enabled = false; btnClose.enabled = true; btnUseActive.enabled = false; btnChooseAI.enabled = false; btnChooseOut.enabled = false;
             status.text = "正在生成轮廓刀版，请稍候…（组数多时请耐心等待）";
             try { win.update(); } catch (u0) { }
             // 关键：palette 按钮回调里不能直接访问 app.activeDocument / 新建文档，会报 “there is no document”。
@@ -889,13 +1074,14 @@
                 ",offsetMM:" + Number(cfg.offsetMM) +
                 ",scope:" + qs(cfg.scope) +
                 ",autoFit:" + (cfg.autoFit ? "true" : "false") + "}";
-            var jobCode = "try{ $.global.__FRIDGE_OUTLINE_SILENT = true; $.global.__FRIDGE_OUTLINE_SILENT_AT = new Date().getTime(); try{ $.evalFile(new File(" + qs(selfPath) + ")); }catch(eEval){ $.global.__FRIDGE_OUTLINE_SILENT = false; $.global.__FRIDGE_OUTLINE_SILENT_AT = 0; throw eEval; } $.global.__FRIDGE_OUTLINE_SILENT = false; $.global.__FRIDGE_OUTLINE_SILENT_AT = 0; var __cfg = " + cfgStr + "; $.global.__FRIDGE_OUTLINE_JOB_RESULT = $.global.__FRIDGE_OUTLINE_RUN(__cfg); } catch(e) { $.global.__FRIDGE_OUTLINE_SILENT = false; $.global.__FRIDGE_OUTLINE_SILENT_AT = 0; $.global.__FRIDGE_OUTLINE_JOB_RESULT = 'ERR ' + String(e.message || e) + (e.line ? '（行 ' + e.line + '）' : ''); }";
+            var jobCode = "try{ $.global.__FRIDGE_OUTLINE_SILENT = true; $.global.__FRIDGE_OUTLINE_SILENT_AT = new Date().getTime(); try{ $.evalFile(new File(" + qs(selfPath) + ")); }catch(eEval){ $.global.__FRIDGE_OUTLINE_SILENT = false; $.global.__FRIDGE_OUTLINE_SILENT_AT = 0; throw eEval; } $.global.__FRIDGE_OUTLINE_SILENT = false; $.global.__FRIDGE_OUTLINE_SILENT_AT = 0; $.global.__FRIDGE_OUTLINE_STATE = null; $.global.__FRIDGE_OUTLINE_CANCEL = false; $.global.__FRIDGE_OUTLINE_JOB_RESULT = ''; var __cfg = " + cfgStr + "; $.global.__FRIDGE_OUTLINE_PREPARE(__cfg); } catch(e) { $.global.__FRIDGE_OUTLINE_SILENT = false; $.global.__FRIDGE_OUTLINE_SILENT_AT = 0; $.global.__FRIDGE_OUTLINE_STATE = null; $.global.__FRIDGE_OUTLINE_JOB_RESULT = 'ERR ' + String(e.message || e) + (e.line ? '（行 ' + e.line + '）' : ''); }";
             var jobFile = new File(Folder.userData.fsName + "/FridgeOutline_job.jsx");
             jobFile.encoding = "UTF-8";
             if (!jobFile.open("w")) { throw Error("无法写入任务文件：" + jobFile.fsName); }
             jobFile.write(jobCode); jobFile.close();
             $.global.__FRIDGE_OUTLINE_JOB_RESULT = "";
             $.global.__FRIDGE_OUTLINE_JOB_DONE = function () { completeOutlineJob($.global.__FRIDGE_OUTLINE_JOB_RESULT, false); };
+            $.global.__FRIDGE_OUTLINE_PROGRESS = function (text) { try { if ($.global.__FRIDGE_OUTLINE_WIN === win) { status.text = String(text); } } catch (ignProgText) { } try { if ($.global.__FRIDGE_OUTLINE_WIN === win) { win.update(); } } catch (ignProgUpd) { } };
             var launched = helper.execute();
             if (!launched) { throw Error("启动辅助执行器失败。"); }
         } catch (e) {
