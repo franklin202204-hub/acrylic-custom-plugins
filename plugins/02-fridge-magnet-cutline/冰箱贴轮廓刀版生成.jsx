@@ -669,7 +669,17 @@
     }
 
     // ---------------- 测试入口 ----------------
-    if ($.global.__FRIDGE_OUTLINE_SILENT) {
+    // 只有后台任务刚设置的静默标记才生效（带时间戳，10 秒内）；旧的残留标记不会再把正常启动挡掉
+    var outlineSilentRun = false;
+    try {
+        if ($.global.__FRIDGE_OUTLINE_SILENT) {
+            var outlineSilentAt = Number($.global.__FRIDGE_OUTLINE_SILENT_AT || 0);
+            outlineSilentRun = outlineSilentAt > 0 && (new Date().getTime() - outlineSilentAt < 10000);
+        }
+    } catch (ignoreSilent) { }
+    $.global.__FRIDGE_OUTLINE_SILENT = false;
+    $.global.__FRIDGE_OUTLINE_SILENT_AT = 0;
+    if (outlineSilentRun) {
         $.global.__FRIDGE_OUTLINE_RUN = function (cfg) {
             try {
                 var r = runBatch(cfg, null);
@@ -879,7 +889,7 @@
                 ",offsetMM:" + Number(cfg.offsetMM) +
                 ",scope:" + qs(cfg.scope) +
                 ",autoFit:" + (cfg.autoFit ? "true" : "false") + "}";
-            var jobCode = "try{ $.global.__FRIDGE_OUTLINE_SILENT = true; $.evalFile(new File(" + qs(selfPath) + ")); $.global.__FRIDGE_OUTLINE_SILENT = false; var __cfg = " + cfgStr + "; $.global.__FRIDGE_OUTLINE_JOB_RESULT = $.global.__FRIDGE_OUTLINE_RUN(__cfg); } catch(e) { $.global.__FRIDGE_OUTLINE_JOB_RESULT = 'ERR ' + String(e.message || e) + (e.line ? '（行 ' + e.line + '）' : ''); }";
+            var jobCode = "try{ $.global.__FRIDGE_OUTLINE_SILENT = true; $.global.__FRIDGE_OUTLINE_SILENT_AT = new Date().getTime(); try{ $.evalFile(new File(" + qs(selfPath) + ")); }catch(eEval){ $.global.__FRIDGE_OUTLINE_SILENT = false; $.global.__FRIDGE_OUTLINE_SILENT_AT = 0; throw eEval; } $.global.__FRIDGE_OUTLINE_SILENT = false; $.global.__FRIDGE_OUTLINE_SILENT_AT = 0; var __cfg = " + cfgStr + "; $.global.__FRIDGE_OUTLINE_JOB_RESULT = $.global.__FRIDGE_OUTLINE_RUN(__cfg); } catch(e) { $.global.__FRIDGE_OUTLINE_SILENT = false; $.global.__FRIDGE_OUTLINE_SILENT_AT = 0; $.global.__FRIDGE_OUTLINE_JOB_RESULT = 'ERR ' + String(e.message || e) + (e.line ? '（行 ' + e.line + '）' : ''); }";
             var jobFile = new File(Folder.userData.fsName + "/FridgeOutline_job.jsx");
             jobFile.encoding = "UTF-8";
             if (!jobFile.open("w")) { throw Error("无法写入任务文件：" + jobFile.fsName); }
@@ -894,6 +904,8 @@
     };
 
     refreshAIInfo();
+    $.global.__FRIDGE_OUTLINE_WIN = win;
+    try { win.center(); } catch (ignoreCenter) { }
     win.show();
     $.global.__FRIDGE_OUTLINE_WIN = win;
 }());

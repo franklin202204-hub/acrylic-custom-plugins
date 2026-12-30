@@ -516,8 +516,17 @@ function CaptionReaderFactory(core, script) {
     $.global.__FridgeCaptionBuildPlan = buildPlan;
     $.global.__FridgeCaptionLoadOrders = loadOrdersFromXlsx;
 
-    // 静默标志只允许跳过这一次（避免测试残留把正常拖入运行也静默掉）
-    if ($.global.__FridgeCaptionSilent) { $.global.__FridgeCaptionSilent = false; return; }
+    // 静默标志只允许后台任务在刚设置后的 10 秒内跳过 UI；旧的残留标记不再影响正常拖入/脚本启动
+    var captionSilentRun = false;
+    try {
+        if ($.global.__FridgeCaptionSilent) {
+            var captionSilentAt = Number($.global.__FridgeCaptionSilentAt || 0);
+            captionSilentRun = captionSilentAt > 0 && (new Date().getTime() - captionSilentAt < 10000);
+        }
+    } catch (ignoreSilentAt) { }
+    $.global.__FridgeCaptionSilent = false;
+    $.global.__FridgeCaptionSilentAt = 0;
+    if (captionSilentRun) { return; }
 
     // ---------------- UI ----------------
     // 用非模态 palette，窗口保留时不会锁住 Illustrator / 其他软件，可继续操作
@@ -777,7 +786,7 @@ function CaptionReaderFactory(core, script) {
             ",excelPath:" + qs(o.excelPath) +
             ",outDir:" + qs(o.outDir) +
             ",silent:false}";
-        var jobCode = "try{ $.global.__FridgeCaptionSilent = true; $.evalFile(new File(" + qs(selfPath) + ")); var __cfg = " + cfgStr + "; $.global.__FridgeCaptionJobResult = $.global.__FridgeCaptionRun(__cfg); } catch(e) { $.global.__FridgeCaptionJobResult = 'ERR:' + String(e.message || e) + (e.line ? '（行 ' + e.line + '）' : ''); }";
+        var jobCode = "try{ $.global.__FridgeCaptionSilent = true; $.global.__FridgeCaptionSilentAt = new Date().getTime(); try{ $.evalFile(new File(" + qs(selfPath) + ")); }catch(eEval){ $.global.__FridgeCaptionSilent = false; $.global.__FridgeCaptionSilentAt = 0; throw eEval; } $.global.__FridgeCaptionSilent = false; $.global.__FridgeCaptionSilentAt = 0; var __cfg = " + cfgStr + "; $.global.__FridgeCaptionJobResult = $.global.__FridgeCaptionRun(__cfg); } catch(e) { $.global.__FridgeCaptionSilent = false; $.global.__FridgeCaptionSilentAt = 0; $.global.__FridgeCaptionJobResult = 'ERR:' + String(e.message || e) + (e.line ? '（行 ' + e.line + '）' : ''); }";
         try {
             var jobFile = new File(Folder.userData.fsName + "/FridgeCaption_job.jsx");
             jobFile.encoding = "UTF-8";
@@ -793,5 +802,7 @@ function CaptionReaderFactory(core, script) {
             completeJob("ERR:" + String(eEx.message || eEx), true);
         }
     };
+    try { win.center(); } catch (ignCenter) { }
     win.show();
+    $.global.__FridgeCaptionWin = win;
 }());
